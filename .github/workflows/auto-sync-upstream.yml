@@ -1,0 +1,79 @@
+name: Auto Sync Upstream
+
+on:
+  schedule:
+    - cron: '25 17 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-sync-default-branch
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Merge upstream and maintain schedule
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          metadata=$(gh api "repos/$REPO")
+          parent=$(jq -r '.parent.full_name // empty' <<< "$metadata")
+          upstream_branch=$(jq -r '.parent.default_branch // empty' <<< "$metadata")
+          [ -n "$parent" ] || { echo 'No accessible upstream parent.' >&2; exit 1; }
+          git remote add upstream "https://github.com/$parent.git"
+          git fetch --no-tags upstream "+refs/heads/$upstream_branch:refs/remotes/upstream/source"
+          upstream_sha=$(git rev-parse refs/remotes/upstream/source)
+          if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+            echo 'Already contains the latest upstream commit.'
+          else
+            if ! git merge --no-ff --no-commit "$upstream_sha"; then
+              # Workflow files belong to this fork; other conflicts need review.
+              mapfile -t conflicts < <(git diff --name-only --diff-filter=U)
+              if [ "${#conflicts[@]}" -eq 0 ]; then
+                echo 'Merge failed without resolvable file conflicts.' >&2
+                exit 1
+              fi
+              for path in "${conflicts[@]}"; do
+                case "$path" in
+                  .github/workflows/*) ;;
+                  *) echo "Upstream conflict requires review: $path" >&2; exit 1 ;;
+                esac
+              done
+            fi
+            git restore --source=HEAD --staged --worktree -- .github/workflows
+            git commit -m 'chore: merge upstream updates preserving fork workflows'
+          fi
+          # A monthly commit prevents GitHub's 60-day schedule inactivity stop.
+          marker=.github/upstream-sync-activity.txt
+          month=$(date -u +%Y-%m)
+          if [ ! -f "$marker" ] || [ "$(cat "$marker")" != "$month" ]; then
+            mkdir -p .github
+            printf '%s\n' "$month" > "$marker"
+            git add -- "$marker"
+            git commit -m 'chore: maintain upstream sync schedule'
+          fi
+          git merge-base --is-ancestor "$upstream_sha" HEAD
+          git push origin "HEAD:refs/heads/$BRANCH"
+          remote_sha=$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)
+          [ "$remote_sha" = "$(git rev-parse HEAD)" ] || { echo 'Remote changed during verification.' >&2; exit 1; }
+          echo "### Upstream sync verified" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Upstream: $parent ($upstream_branch)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Upstream commit: $upstream_sha" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Fork commit: $remote_sha" >> "$GITHUB_STEP_SUMMARY"
