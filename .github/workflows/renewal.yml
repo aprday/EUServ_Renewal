@@ -1,13 +1,11 @@
 name: Euserv VPS Renewal
 on:
   schedule:
-    # 每日巡检：脚本自动判断是否到续约日期，未到期时秒退。
-    # 固定 cron + 服务端日期判断，替代旧的「改文件动态 cron」设计——
-    # 后者需要能改 .github/workflows/ 的 PAT（github.token 无 workflows 权限），
-    # PAT 一过期整条链路就断（2026-09-25 即因此漏续）。
-    - cron: 30 2 * * *
+    # 到期日调度：cron 指向脚本算出的下次续约日期，只在到期日运行。
+    # 运行成功后自动把 cron 改成下一个续约日期；失败则临时切到每日重试，
+    # 成功后再切回下次续约日期。当前为 2026-12-30。
+    - cron: 0 0 30 12 *
   workflow_dispatch:
-# contents:write 仅供 checkout 持久化凭据使用；无任何回写文件的步骤。
 permissions:
   contents: read
 jobs:
@@ -41,9 +39,16 @@ jobs:
           source venv/bin/activate
           python -m pip install --upgrade pip
           python -c "import requests, bs4" 2>/dev/null || pip install -r requirements.txt
+      - name: Prepare CA bundle for EUserv TLS chain
+        run: |
+          # EUserv 只下发叶子证书，缺少 Let's Encrypt YR2 -> Root YR 中间证书，
+          # 仅用 certifi 会报 CERTIFICATE_VERIFY_FAILED；把仓库内中间证书追加进 CA bundle。
+          venv/bin/python -c "import certifi; print(open(certifi.where()).read())" > ca-bundle.pem
+          cat euserv-chain.pem >> ca-bundle.pem
       - name: Run renewal script with retry
         id: renewal
         env:
+          REQUESTS_CA_BUNDLE: ${{ github.workspace }}/ca-bundle.pem
           EUSERV_USERNAME: ${{ secrets.EUSERV_USERNAME }}
           EUSERV_PASSWORD: ${{ secrets.EUSERV_PASSWORD }}
           EUSERV_2FA: ${{ secrets.EUSERV_2FA }}
@@ -84,7 +89,7 @@ jobs:
                 exit 0
                 ;;
               2)
-                echo "⏭️ 未到续约日期，跳过执行 (每日巡检将再次尝试)"
+                echo "⏭️ 未到续约日期，跳过执行 (到期日调度将更新 cron)"
                 # 正常退出，让后续步骤执行动态调度更新
                 exit 0
                 ;;
@@ -100,6 +105,14 @@ jobs:
 
           echo "💥 所有 $MAX_RETRIES 次重试均失败"
           exit 1
+      - name: Update schedule for next renewal
+        if: always() && (steps.renewal.outcome == 'success' || steps.renewal.outcome == 'failure')
+        env:
+          PAT: ${{ secrets.PAT_WITH_WORKFLOW_SCOPE }}
+          OUTCOME: ${{ steps.renewal.outcome }}
+          NEXT_CRON: ${{ steps.renewal.outputs.next_cron }}
+          NEXT_DATE: ${{ steps.renewal.outputs.next_date }}
+        run: python3 .github/scripts/update_schedule.py
       - name: Upload failed captcha for debugging
         if: failure()
         uses: actions/upload-artifact@v7
